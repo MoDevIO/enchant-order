@@ -1,783 +1,373 @@
-const ENCHANTMENT_LIMIT_INCLUSIVE = 10;
+const WORD_BANK = [
+  { word: "abate", definition: "to become less intense or widespread" },
+  { word: "banter", definition: "playful and friendly exchange of teasing remarks" },
+  { word: "candor", definition: "the quality of being open and honest" },
+  { word: "daunt", definition: "to discourage or intimidate" },
+  { word: "elated", definition: "filled with joy or pride" },
+  { word: "fervent", definition: "having or displaying a passionate intensity" },
+  { word: "gallant", definition: "brave; heroic" },
+  { word: "harbor", definition: "to keep a thought or feeling in one's mind" },
+  { word: "impart", definition: "to make information known" },
+  { word: "jaunty", definition: "having a lively, cheerful, and self-confident manner" },
+  { word: "keen", definition: "having or showing eagerness or enthusiasm" },
+  { word: "lucid", definition: "expressed clearly; easy to understand" },
+  { word: "muster", definition: "to gather or assemble" },
+  { word: "nimble", definition: "quick and light in movement or action" },
+  { word: "ornate", definition: "made in an intricate shape or decorated with complex patterns" },
+  { word: "plummet", definition: "to fall suddenly and steeply" },
+  { word: "quell", definition: "to put an end to; to suppress" },
+  { word: "resolute", definition: "purposeful, determined, and unwavering" },
+  { word: "serene", definition: "calm, peaceful, and untroubled" },
+  { word: "tact", definition: "skill and sensitivity in dealing with others" },
+  { word: "upheaval", definition: "a sudden violent disruption or change" },
+  { word: "vigor", definition: "physical strength and good health" },
+  { word: "wary", definition: "feeling or showing caution" },
+  { word: "yield", definition: "to produce or provide" },
+  { word: "zeal", definition: "great energy or enthusiasm" }
+];
 
-let worker;
-let start_time;
-let total_steps;
-let total_tries;
-let languageJson;
-let languageId;
-let enchants_list;
-
-const languages = {
-    'en'    : 'English',
-
-    // in alphabetical order
-    'de'    : 'Deutsch',
-    'es-ES' : 'Español',
-    'fr-FR' : 'Français',
-    'it-IT' : 'Italiano',
-    'nl'    : 'Nederlands',
-    'pl-PL' : 'Polski',
-    'pt-BR' : 'Português',
-    'vi-VN' : 'Tiếng Việt',
-    'tr-TR' : 'Türkçe',
-    'be-BY' : 'Беларуская',
-    'ru-RU' : 'Русский',
-    'ua-UA' : 'Українська',
-    'th-TH' : 'ภาษาไทย',
-    'zh-CN' : '中文',
-    'ja-JP' : '日本語',
-    'ko-KR' : '한국어',
-
+const FALL_CONFIG = {
+  startDuration: 9000,
+  minimumDuration: 4500,
+  durationStep: 280,
+  baseAltitude: 180,
 };
 
-const languages_cache_key = 6;
+const state = {
+  xp: 0,
+  streak: 0,
+  roundsCompleted: 0,
+  roundsCleared: 0,
+  currentQuestion: null,
+  fallStart: 0,
+  fallDuration: FALL_CONFIG.startDuration,
+  animationId: null,
+  skyMetrics: null,
+  answered: false,
+  bannerTimer: null,
+};
 
-window.onload = function() {
+const elements = {
+  startButton: document.getElementById("start-run"),
+  intro: document.getElementById("round-intro"),
+  questionCard: document.getElementById("question-card"),
+  questionTitle: document.getElementById("question-title"),
+  questionPrompt: document.getElementById("question-prompt"),
+  answerForm: document.getElementById("text-answer"),
+  answerInput: document.getElementById("answer-input"),
+  choices: document.getElementById("choices"),
+  timeBoost: document.getElementById("time-boost"),
+  resultBanner: document.getElementById("result-banner"),
+  resultTitle: document.getElementById("result-title"),
+  resultDetail: document.getElementById("result-detail"),
+  nextButton: document.getElementById("next-round"),
+  xp: document.getElementById("xp"),
+  streak: document.getElementById("streak"),
+  accuracy: document.getElementById("accuracy"),
+  player: document.querySelector(".player"),
+  sky: document.querySelector(".sky-well"),
+  altitude: document.getElementById("altitude"),
+  log: document.getElementById("log-entries"),
+};
 
-    worker = new Worker("work.js?6");
-    worker.onmessage = function(event) {
-        if (event.data.msg === "complete") {
-            afterFoundOptimalSolution(event.data);
-        }
+elements.startButton.addEventListener("click", startGame);
+elements.nextButton.addEventListener("click", () => {
+  hideBanner();
+  nextRound();
+});
+elements.answerForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!state.currentQuestion || state.answered) {
+    return;
+  }
+  const rawGuess = elements.answerInput.value.trim();
+  const guess = rawGuess.toLowerCase();
+  if (!guess) {
+    announce("Keep diving!", "Type the matching word before you land.");
+    return;
+  }
+  const isCorrect = guess === state.currentQuestion.answer;
+  registerAttempt(isCorrect, rawGuess);
+  if (isCorrect) {
+    endRound(true, state.currentQuestion.entry.word);
+  } else {
+    elements.answerInput.value = "";
+  }
+});
+
+function startGame() {
+  resetState();
+  elements.intro.hidden = true;
+  nextRound();
+}
+
+function resetState() {
+  state.xp = 0;
+  state.streak = 0;
+  state.roundsCompleted = 0;
+  state.roundsCleared = 0;
+  state.fallDuration = FALL_CONFIG.startDuration;
+  state.skyMetrics = null;
+  updateHud();
+  clearLog();
+  hideBanner();
+}
+
+function nextRound() {
+  state.currentQuestion = buildQuestion();
+  state.answered = false;
+  state.roundsCompleted += 1;
+  state.fallDuration = Math.max(
+    FALL_CONFIG.minimumDuration,
+    FALL_CONFIG.startDuration - (state.roundsCompleted - 1) * FALL_CONFIG.durationStep
+  );
+
+  renderQuestion();
+  prepareInteraction();
+  startFall();
+}
+
+function buildQuestion() {
+  const entry = WORD_BANK[Math.floor(Math.random() * WORD_BANK.length)];
+  const typingChallenge = Math.random() < 0.5;
+  if (typingChallenge) {
+    return {
+      type: "typing",
+      entry,
+      prompt: entry.definition,
+      answer: entry.word.toLowerCase(),
+      title: "Identify the Word",
     };
-    worker.postMessage({
-        msg: "set_data",
-        data: data
-    });
-
-    buildItemSelection();
-    buildEnchantmentSelection();
-    buildCalculateButton();
-    buildFilters();
-    setupLanguage();
-};
-
-function buildCalculateButton() {
-    $("#calculate").click(calculate);
+  }
+  const wrongDefinitions = pickUniqueDefinitions(entry.word, 3);
+  const options = shuffle([entry.definition, ...wrongDefinitions]);
+  return {
+    type: "choice",
+    entry,
+    prompt: `What does "${entry.word}" mean?`,
+    options,
+    answer: entry.definition,
+    title: "Match the Meaning",
+  };
 }
 
-function buildFilters() {
-    $("#allow_incompatible").change(allowIncompatibleChanged);
-    $("#allow_many").change(allowManyChanged);
+function pickUniqueDefinitions(excludeWord, count) {
+  const pool = WORD_BANK.filter((item) => item.word !== excludeWord);
+  const definitions = [];
+  while (definitions.length < count && pool.length) {
+    const index = Math.floor(Math.random() * pool.length);
+    const [selected] = pool.splice(index, 1);
+    definitions.push(selected.definition);
+  }
+  return definitions;
 }
 
-function buildItemSelection() {
-    data.items.forEach(item_namespace => {
-        const item_listbox_metadata = { value: item_namespace };
-        const item_listbox = $("<option/>", item_listbox_metadata);
-        item_listbox.text(item_namespace).appendTo("select#item");
-    });
+function renderQuestion() {
+  const question = state.currentQuestion;
+  if (!question) return;
+  elements.questionCard.hidden = false;
+  elements.questionCard.classList.remove("typing-mode", "choice-mode");
+  const modeClass = question.type === "typing" ? "typing-mode" : "choice-mode";
+  elements.questionCard.classList.add(modeClass);
+  elements.questionTitle.textContent = question.title;
+  elements.questionPrompt.textContent = question.prompt;
+
+  if (question.type === "typing") {
+    elements.answerForm.hidden = false;
+    elements.choices.hidden = true;
+    elements.answerInput.value = "";
+    elements.answerInput.placeholder = "Type the matching word";
+    setTimeout(() => elements.answerInput.focus(), 80);
+  } else {
+    elements.answerForm.hidden = true;
+    renderChoices(question.options, question.answer);
+  }
 }
 
-function incompatibleGroupFromNamespace(enchantment_namespace) {
-    const enchantments_metadata = data.enchants;
-
-    const incompatible_namespaces_queue = [enchantment_namespace];
-    const incompatible_namespaces = [];
-
-    while (incompatible_namespaces_queue.length) {
-        const incompatible_namespace = incompatible_namespaces_queue.shift();
-        const incompatible_already_grouped = incompatible_namespaces.includes(incompatible_namespace);
-
-        if (!incompatible_already_grouped) {
-            incompatible_namespaces.push(incompatible_namespace);
-            const enchantment_metadata = enchantments_metadata[incompatible_namespace];
-            const new_incompatible_namespaces = enchantment_metadata.incompatible;
-
-            new_incompatible_namespaces.forEach(new_incompatible_namespace => {
-                const new_incompatible_already_grouped = incompatible_namespaces.includes(new_incompatible_namespace);
-                const new_incompatible_in_queue = incompatible_namespaces_queue.includes(new_incompatible_namespace);
-                const push_new_incompatible = !new_incompatible_already_grouped && !new_incompatible_in_queue;
-                if (push_new_incompatible) {
-                    incompatible_namespaces_queue.push(new_incompatible_namespace);
-                }
-            });
-        }
-    }
-
-    incompatible_namespaces.sort();
-    return incompatible_namespaces;
-}
-
-function buildEnchantList(item_namespace_chosen) {
-    const enchantments_metadata = data.enchants;
-
-    $("#enchants table").html("");
-
-    //
-    // first, filter out which enchants apply to this item
-    //
-
-    const item_enchantment_namespaces = [];
-    let enchantment_level_maxmax = 0;
-
-    const enchantment_namespaces = Object.keys(enchantments_metadata);
-    enchantment_namespaces.forEach(enchantment_namespace => {
-
-        const enchantment_metadata = enchantments_metadata[enchantment_namespace];
-        const item_namespaces = enchantment_metadata.items;
-
-        let allow_enchantment = false;
-        if (item_namespace_chosen === "book") {
-            allow_enchantment = true;
-        } else {
-            item_namespaces.forEach(item_namespace => {
-                if (item_namespace === item_namespace_chosen) {
-                    allow_enchantment = true;
-                }
-            });
-        }
-
-        if (allow_enchantment) {
-            const enchantment_max_level = enchantment_metadata.levelMax;
-            enchantment_level_maxmax = Math.max(enchantment_level_maxmax, enchantment_max_level);
-            item_enchantment_namespaces.push(enchantment_namespace);
-        }
-    });
-
-    //
-    // next, group them by incompatible enchants
-    //
-
-    const enchantment_groups = [];
-    const enchantments_grouped = [];
-
-    function filterEnchantmentGroup(enchantment_namespace) {
-        return item_enchantment_namespaces.includes(enchantment_namespace);
-    }
-
-    item_enchantment_namespaces.forEach(enchantment_namespace => {
-        const namespace_already_grouped = enchantments_grouped.includes(enchantment_namespace);
-        if (namespace_already_grouped) return;
-
-        let enchantment_group = incompatibleGroupFromNamespace(enchantment_namespace);
-        enchantment_group = enchantment_group.filter(filterEnchantmentGroup);
-
-        enchantment_group.forEach(enchantment_namespace => {
-            const enchantment_already_grouped = enchantments_grouped.includes(enchantment_namespace);
-            if (!enchantment_already_grouped) {
-                enchantments_grouped.push(enchantment_namespace);
-            }
-        });
-
-        enchantment_groups.push(enchantment_group);
-    });
-
-    let group_toggle_color = true;
-
-    enchantment_groups.forEach(enchantment_group => {
-        enchantment_group.forEach(enchantment_namespace => {
-            const enchantment_metadata = enchantments_metadata[enchantment_namespace];
-            const enchantment_max_level = enchantment_metadata.levelMax;
-            const enchantment_name = languageJson.enchants[enchantment_namespace];
-
-            const enchantment_row = $("<tr>");
-            enchantment_row.addClass(group_toggle_color ? "group1" : "group2");
-            enchantment_row.append($("<td>").append(enchantment_name));
-            for (let enchantment_level = 1; enchantment_level <= enchantment_level_maxmax; enchantment_level++) {
-                if (enchantment_max_level >= enchantment_level) {
-                    const enchantment_button_data = {
-                        level: enchantment_level,
-                        enchant: enchantment_name
-                    };
-                    const enchantment_button = $("<button>");
-                    enchantment_button.append(enchantment_level);
-                    enchantment_button.addClass("off");
-                    enchantment_button.addClass("level-button");
-                    enchantment_button.data(enchantment_button_data);
-
-                    const enchantment_row_append = $("<td>").append(enchantment_button);
-                    enchantment_row.append(enchantment_row_append);
-                } else {
-                    enchantment_row.append($("<td>"));
-                }
-            }
-
-            $("#enchants table").append(enchantment_row);
-        });
-
-        group_toggle_color = !group_toggle_color;
-    });
-
-    $("#enchants").show();
-    updateCalculateButtonState();
-}
-
-function doAllowIncompatibleEnchantments() {
-    const allow_incompatible_checkbox = $("#allow_incompatible");
-    return allow_incompatible_checkbox.is(":checked");
-}
-
-function doAllowManyEnchantments() {
-    const allow_many_checkbox = $("#allow_many");
-    return allow_many_checkbox.is(":checked");
-}
-
-function allowIncompatibleChanged() {
-    const allow_incompatible = doAllowIncompatibleEnchantments();
-    if (!allow_incompatible) {
-        turnOffLevelButtons();
-    }
-}
-
-function allowManyChanged() {
-    const allow_many = doAllowManyEnchantments();
-    if (!allow_many) {
-        turnOffLevelButtons();
-    }
-}
-
-function turnOffLevelButtons() {
-    const enchantment_buttons = $(".level-button");
-    turnOffButtons(enchantment_buttons);
-}
-
-function buildEnchantmentSelection() {
-    $("select#item").change(function() {
-        const item_namespace_selected = $("select#item option:selected").val();
-        if (item_namespace_selected) {
-            buildEnchantList(item_namespace_selected);
-            $("#overrides").show();
-        } else {
-            $("#enchants").hide();
-            $("#overrides").hide();
-        }
-    });
-
-    $("#enchants table").on("click", "button", function() {
-        levelButtonClicked($(this));
-    });
-}
-
-function displayTime(time_milliseconds) {
-    let time_text;
-
-    if (time_milliseconds < 1) {
-        const time_microseconds = Math.round(time_milliseconds * 1000);
-        time_text = Math.round(time_microseconds) + languageJson.microseconds;
-    } else if (time_milliseconds < 1000) {
-        const time_round = Math.round(time_milliseconds);
-        time_text = pluralize(time_round, 'millisecond');
-    } else {
-        const time_seconds = Math.round(time_milliseconds / 1000);
-        time_text = pluralize(time_seconds, 'second');
-    }
-
-    return time_text;
-}
-
-function displayLevelsText(levels) {
-    let level_text;
-    level_text = pluralize(levels, 'level');
-    return level_text;
-}
-
-function pluralize(num, key_root) {
-
-    if (languageJson.use_russian_plurals) {
-      if ((num % 10 === 1) && (num < 10 || num > 15)) {
-        return String(num) + languageJson[key_root];
-      } else if ((num % 10 === 2 || num % 10 === 3 || num % 10 === 4) && (num < 10 || num > 15)) {
-        return String(num) + languageJson[key_root + '_low'];
+function renderChoices(options, answer) {
+  elements.choices.innerHTML = "";
+  elements.choices.hidden = false;
+  options.forEach((option) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = option;
+    button.addEventListener("click", () => {
+      if (state.answered) return;
+      const isCorrect = option === answer;
+      registerAttempt(isCorrect, option);
+      if (isCorrect) {
+        endRound(true, state.currentQuestion.entry.word);
       } else {
-        return String(num) + languageJson[key_root + '_high'];
+        button.disabled = true;
       }
-    }
-
-    if (num === 1) {
-      return String(num) + languageJson[key_root];
-    } else {
-      return String(num) + languageJson[key_root + '_s'];
-    }
-}
-
-function displayXpText(xp, minimum_xp = -1) {
-    let xp_text = "";
-    if (minimum_xp >= 0) {
-        xp_text += commaify(minimum_xp) + "-";
-    }
-    xp_text += commaify(xp) + languageJson.xp;
-    return xp_text;
-}
-
-function commaify(n) {
-    let out = "";
-    let nstr = "" + n;
-    while (nstr.length > 3) {
-        out = "," + nstr.substr(nstr.length - 3) + out;
-        nstr = nstr.substr(0, nstr.length - 3);
-    }
-    return nstr + out;
-}
-
-function displayLevelXpText(levels, xp, minimum_xp = -1) {
-    const level_text = displayLevelsText(levels);
-    const xp_text = displayXpText(xp, minimum_xp);
-    return level_text + " (" + xp_text + ")";
-}
-
-function displayInstructionText(instruction) {
-    const left_item_obj = instruction[0];
-    const right_item_obj = instruction[1];
-    const levels = instruction[2];
-    const xp = instruction[3]
-    const work = instruction[4];
-
-    const left_item_text = displayItemText(left_item_obj);
-    const right_item_text = displayItemText(right_item_obj);
-
-    const instruction_text = languageJson.combine + " <i>" + left_item_text + "</i> " + languageJson.with + " <i>" + right_item_text + "</i>";
-    const cost_text = languageJson.cost + displayLevelXpText(levels, xp);
-    const prior_work_text = languageJson.prior_work_penalty + displayLevelsText(work);
-
-    return instruction_text + "<br><small>" + cost_text + ", " + prior_work_text + "</small>";
-}
-
-function displayEnchantmentsText(enchants) {
-    let count = enchants.length
-    //let max_level = data.enchants[enchants].levelMax;
-
-    let text = "";
-    if (count >= 1) text += "(";
-    enchants.forEach((enchant, index) => {
-        if (languageJson.enchants.hasOwnProperty(enchant)) {
-            text += languageJson.enchants[enchant];
-            if (data.enchants[enchant].levelMax > 1) {
-                text += ' ' + enchants_list.find(([entry]) => entry === enchant)[1]
-            }
-
-            if (index !== count - 1) text += ", ";
-        }
-
     });
-    if (count >= 1) text += ")";
-
-    return text;
+    elements.choices.appendChild(button);
+  });
 }
 
-function displayItemText(item_obj) {
+function prepareInteraction() {
+  enableInputs();
+  hideBanner();
+}
 
-    let item_namespace;
-    let enchantments_obj = [];
-    if (languageJson.enchants.hasOwnProperty(item_obj.I)) {
-        enchantments_obj.push(item_obj.I)
-        item_namespace = 'book'
-    } else if (typeof(item_obj.I) === 'string') {
-        item_namespace = item_obj.I
-    } else {
-        item_namespace = languageJson.enchants.hasOwnProperty(item_obj.L.I) ? 'book' : item_obj.L.I;
-        enchants = findEnchantments(item_obj)
-        enchantments_obj = enchants
+function startFall() {
+  if (!state.skyMetrics) {
+    const rect = elements.sky.getBoundingClientRect();
+    const playerRect = elements.player.getBoundingClientRect();
+    const groundHeight = 90; // matches CSS
+    state.skyMetrics = {
+      height: rect.height,
+      playerHeight: playerRect.height,
+      travel: rect.height - playerRect.height - groundHeight + 16,
+    };
+  }
+  state.fallStart = performance.now();
+  cancelAnimationFrame(state.animationId);
+  elements.player.style.transform = "translate(-50%, 0px)";
+  state.animationId = requestAnimationFrame(stepFall);
+}
+
+function stepFall(now) {
+  const elapsed = now - state.fallStart;
+  const progress = Math.min(elapsed / state.fallDuration, 1);
+  const distance = state.skyMetrics.travel * progress;
+  elements.player.style.transform = `translate(-50%, ${distance}px)`;
+
+  const altitude = Math.max(
+    0,
+    Math.round((1 - progress) * FALL_CONFIG.baseAltitude)
+  );
+  elements.altitude.textContent = `${altitude}m`;
+
+  const speedBonus = 1 + Math.max(0, (state.fallDuration - elapsed) / state.fallDuration) * 0.9;
+  elements.timeBoost.textContent = `Speed Bonus: x${speedBonus.toFixed(2)}`;
+
+  if (progress >= 1) {
+    if (!state.answered) {
+      endRound(false, state.currentQuestion.entry.word, true);
     }
-    if (typeof(item_namespace) === 'undefined') {
-        item_namespace = findItemNamespace(item_obj.L)
-    }
-    const icon_text = '<img src="./images/' + item_namespace + '.gif" class="icon">';
-    const items_metadata = languageJson.items;
-    const item_name = items_metadata[item_namespace];
-    const enchantments_text = displayEnchantmentsText(enchantments_obj);
+    return;
+  }
 
-    return icon_text + " " + item_name + " " + enchantments_text;
+  state.animationId = requestAnimationFrame(stepFall);
 }
 
-function findItemNamespace(item) {
-    if (item.L.I) {
-        name = languageJson.enchants.hasOwnProperty(item.L.I) ? 'book' : item.L.I;
-    }
-    else {
-        findItemNamespace(item.L)
-    }
-    return name
+function registerAttempt(isCorrect, guess) {
+  if (!isCorrect) {
+    addLogEntry(false, `Miss: "${guess}" was not the match for ${state.currentQuestion.entry.word.toUpperCase()}.`);
+    state.streak = 0;
+    announce("Glancing Blow", "The mace scraped by. Try another strike!", false);
+  }
 }
 
-function findEnchantments(item) {
-    let enchants = []
-    let child_enchants;
-    for (const key in item) {
-        if (key === "L" || key === "R") {
-            if (!item[key].I) {
-                child_enchants = findEnchantments(item[key])
-                child_enchants.forEach(enchant => {
-                    enchants.push(enchant);
-                })
-            } else {
-                enchants.push(item[key].I)
-            }
-        }
-    }
-    return enchants;
+function endRound(success, word, timedOut = false) {
+  if (state.answered) return;
+  state.answered = true;
+  cancelAnimationFrame(state.animationId);
+  disableInputs();
+
+  const elapsed = performance.now() - state.fallStart;
+  const timeLeft = Math.max(state.fallDuration - elapsed, 0);
+  const speedFactor = state.fallDuration ? timeLeft / state.fallDuration : 0;
+  let detail;
+
+  if (success) {
+    const baseDamage = 24;
+    const damage = Math.round(baseDamage + speedFactor * 48 + state.streak * 6);
+    state.xp += damage;
+    state.streak += 1;
+    state.roundsCleared += 1;
+    detail = `Critical impact! +${damage} XP earned.`;
+    addLogEntry(
+      true,
+      `Success: ${word.toUpperCase()} shattered for +${damage} XP. Meaning: ${state.currentQuestion.entry.definition}.`
+    );
+    announce("Target Shattered", detail, true);
+  } else {
+    state.streak = 0;
+    const missReason = timedOut ? "You hit the ground." : "Answer was off target.";
+    detail = `${missReason} The word was "${word}".`;
+    const logMessage = timedOut
+      ? `Impact absorbed! ${word.toUpperCase()} survived the fall.`
+      : `Strike failed. ${word.toUpperCase()} endures.`;
+    addLogEntry(false, logMessage);
+    announce("Impact Absorbed", detail, true);
+  }
+
+  updateHud();
 }
 
-function updateTime(time_milliseconds) {
-    const timing_text = languageJson.completed_in + displayTime(time_milliseconds);
-    $("#timings").text(timing_text);
-    $("#timings").show();
+function announce(title, detail, allowContinue = false) {
+  elements.resultTitle.textContent = title;
+  elements.resultDetail.textContent = detail;
+  elements.resultBanner.hidden = false;
+  elements.nextButton.hidden = !allowContinue;
+  if (!allowContinue) {
+    if (state.bannerTimer) clearTimeout(state.bannerTimer);
+    state.bannerTimer = setTimeout(hideBanner, 1800);
+  }
 }
 
-
-function updateCumulativeCost(cumulative_levels, cumulative_xp, minimum_xp = -1) {
-    const cost_text = displayLevelXpText(cumulative_levels, cumulative_xp, minimum_xp);
-    const cost_header = $("#level-cost");
-    cost_header.text(cost_text);
+function hideBanner() {
+  elements.resultBanner.hidden = true;
+  elements.nextButton.hidden = true;
+  if (state.bannerTimer) {
+    clearTimeout(state.bannerTimer);
+    state.bannerTimer = null;
+  }
 }
 
-function addInstructionDisplay(instruction) {
-    const display_text = displayInstructionText(instruction);
-    const solution_steps = $("#steps");
-    solution_steps.append($("<li>").html(display_text));
+function enableInputs() {
+  elements.answerInput.disabled = false;
+  Array.from(elements.choices.querySelectorAll("button")).forEach((button) => {
+    button.disabled = false;
+  });
 }
 
-
-function afterFoundOptimalSolution(msg) {
-    $("#progress").hide();
-    $("#phone-warn").hide();
-    const instructions = msg.instructions;
-    const instructions_count = instructions.length;
-    enchants_list = msg.enchants
-
-    const current_time = performance.now();
-    const elapsed_time_milliseconds = current_time - start_time;
-    updateTime(elapsed_time_milliseconds);
-
-    const solution_section = $("#solution");
-    const solution_header = $("#solution-header");
-    const solution_steps = $("#steps");
-    const steps_header = $("#solution h3");
-
-    solution_steps.html("");
-    solution_section.show();
-
-    let minimum_xp;
-    if (instructions_count === 0) {
-        solution_header.html(languageJson.no_solution_found);
-        steps_header.html("");
-        updateCumulativeCost(0, 0);
-    } else {
-        steps_header.html(languageJson.steps);
-
-        const item = msg.item_obj;
-        const cumulative_levels = msg.extra[0];
-        minimum_xp = item.x;
-        const maximum_xp = msg.extra[1]; // UNUSED
-        updateCumulativeCost(cumulative_levels, maximum_xp, minimum_xp);
-
-        instructions.forEach(instruction => {
-            addInstructionDisplay(instruction);
-        });
-
-        if (minimum_xp && minimum_xp !== maximum_xp) {
-            $("#xp-range-note").show();
-        } else {
-            $("#xp-range-note").hide();
-        }
-    }
+function disableInputs() {
+  elements.answerInput.disabled = true;
+  Array.from(elements.choices.querySelectorAll("button")).forEach((button) => {
+    button.disabled = true;
+  });
 }
 
-function enchantmentNamespaceFromStylized(enchantment_name) {
-    const enchantments_metadata = data.enchants;
-    const enchantment_namespaces = Object.keys(enchantments_metadata);
-
-    let namespace_match = "";
-    enchantment_namespaces.forEach(enchantment_namespace => {
-        const enchantment_name_check = languageJson.enchants[enchantment_namespace];
-        if (enchantment_name_check === enchantment_name) namespace_match = enchantment_namespace;
-    });
-
-    return namespace_match;
+function updateHud() {
+  elements.xp.textContent = state.xp;
+  elements.streak.textContent = state.streak;
+  const accuracy = state.roundsCompleted
+    ? Math.round((state.roundsCleared / state.roundsCompleted) * 100)
+    : 0;
+  elements.accuracy.textContent = `${accuracy}%`;
 }
 
-function buttonMatchesName(button, enchantment_name) {
-    const button_name = button.data("enchant");
-    return button_name === enchantment_name;
+function addLogEntry(success, message) {
+  const li = document.createElement("li");
+  li.className = success ? "success-entry" : "fail-entry";
+  li.textContent = message;
+  elements.log.prepend(li);
+  while (elements.log.children.length > 12) {
+    elements.log.removeChild(elements.log.lastElementChild);
+  }
 }
 
-function buttonMatchesLevel(button, enchantment_level) {
-    const button_level = button.data("level");
-    return button_level === enchantment_level;
+function clearLog() {
+  elements.log.innerHTML = "";
 }
 
-function filterButton(button, enchantment_name, enchantment_level = -1) {
-    const button_matches_name = buttonMatchesName(button, enchantment_name);
-    const button_matches_level = buttonMatchesLevel(button, enchantment_level);
-    return button_matches_name && !button_matches_level;
+function shuffle(items) {
+  const array = items.slice();
+  for (let i = array.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [array[i], array[j]] = [array[j], array[i]];
+  }
+  return array;
 }
 
-function turnOffButtons(buttons) {
-    buttons.addClass("off");
-    buttons.removeClass("on");
-    updateCalculateButtonState();
-}
+window.addEventListener("beforeunload", () => {
+  cancelAnimationFrame(state.animationId);
+});
 
-function turnOnButtons(buttons) {
-    buttons.addClass("on");
-    buttons.removeClass("off");
-}
-
-function filterEnchantmentButtons(incompatible_namespaces) {
-    const enchantments_metadata = data.enchants;
-    const enchantment_buttons = $("#enchants button");
-
-    incompatible_namespaces.forEach(incompatible_namespace => {
-        const incompatible_name = languageJson.enchants[incompatible_namespace];
-
-        const matching_buttons = enchantment_buttons.filter(function () {
-            const this_button = $(this);
-            return filterButton(this_button, incompatible_name);
-        });
-        turnOffButtons(matching_buttons);
-    });
-}
-
-function updateLevelButtonForOnState(level_button) {
-    const button_data = level_button.data();
-    const enchantments_metadata = data.enchants;
-    const enchantment_buttons = $("#enchants button");
-
-    turnOnButtons(level_button);
-
-    const enchantment_name = button_data.enchant;
-    const enchantment_level = button_data.level;
-
-    const matching_buttons = enchantment_buttons.filter(function () {
-        const this_button = $(this);
-        return filterButton(this_button, enchantment_name, enchantment_level);
-    });
-    turnOffButtons(matching_buttons);
-
-    const allow_incompatible = doAllowIncompatibleEnchantments();
-    if (!allow_incompatible) {
-        const enchantment_namespace = enchantmentNamespaceFromStylized(enchantment_name);
-        const enchantment_metadata = enchantments_metadata[enchantment_namespace];
-        const incompatible_namespaces = enchantment_metadata.incompatible;
-        filterEnchantmentButtons(incompatible_namespaces);
-    }
-}
-
-function isTooManyEnchantments(enchantment_count) {
-    const allow_many = doAllowManyEnchantments();
-    const many_selected = enchantment_count > ENCHANTMENT_LIMIT_INCLUSIVE;
-    return !allow_many && many_selected;
-}
-
-function levelButtonClicked(button_clicked) {
-    const button_is_on = button_clicked.hasClass("on");
-
-    if (button_is_on) {
-        turnOffButtons(button_clicked);
-    } else {
-        const enchantment_foundation = retrieveEnchantmentFoundation();
-        const enchantment_count = enchantment_foundation.length;
-        const is_too_many = isTooManyEnchantments(enchantment_count + 1);
-
-        if (is_too_many) {
-            let alert_text = "";
-            alert_text += languageJson.too_many_enchantments;
-            alert_text += languageJson.more_than + ENCHANTMENT_LIMIT_INCLUSIVE + languageJson.enchantments_are_not_recommended;
-            alert_text += languageJson.please_select_enchantments;
-            alert(alert_text);
-        } else {
-            updateLevelButtonForOnState(button_clicked);
-        }
-    }
-}
-
-function retrieveEnchantmentFoundation() {
-    const enchantment_foundation = [];
-    const buttons_on = $("#enchants button.on");
-
-    buttons_on.each(function(button_index, button) {
-        const enchantment_name = $(button).data("enchant");
-        const enchantment_level = $(button).data("level");
-        const enchantment_namespace = enchantmentNamespaceFromStylized(enchantment_name);
-        enchantment_foundation.push([enchantment_namespace, enchantment_level]);
-    });
-
-    return enchantment_foundation;
-}
-
-function retrieveCheapnessMode() {
-    return $('input[name="cheapness-mode"]:checked').val();
-}
-
-function retrieveSelectedItem() {
-    return $("select#item option:selected").val();
-}
-
-function updateCalculateButtonState() {
-    const enchantment_foundation = retrieveEnchantmentFoundation();
-    if (enchantment_foundation.length === 0) {
-        $("#calculate").attr("disabled", true);
-    } else {
-        $("#calculate").attr("disabled", false);
-    }
-}
-
-function calculate() {
-    const enchantment_foundation = retrieveEnchantmentFoundation();
-    const no_enchantments_selected = enchantment_foundation.length === 0;
-    if (no_enchantments_selected) return;
-
-    const cheapness_mode = retrieveCheapnessMode();
-    const item_namespace = retrieveSelectedItem();
-
-    startCalculating(item_namespace, enchantment_foundation, cheapness_mode);
-}
-
-function solutionHeaderTextFromMode(mode) {
-    let solution_header_text;
-    if (mode === "levels") {
-        solution_header_text = languageJson.optimal_solution_cumulative_levels;
-    } else if (mode === "prior_work") {
-        solution_header_text = languageJson.optimal_solution_prior_work;
-    }
-    return solution_header_text;
-}
-
-function updateSolutionHeader(mode) {
-    const solution_header_text = solutionHeaderTextFromMode(mode);
-    const solution_header = $("#solution-header");
-    solution_header.text(solution_header_text);
-}
-
-function startCalculating(item_namespace, enchantment_foundation, mode) {
-    if (enchantment_foundation.length >= 6) {
-        if (
-            navigator.userAgent.match(/Android/i) ||
-            navigator.userAgent.match(/iPhone/i) ||
-            navigator.userAgent.match(/iPad/i)
-        ) {
-            $("#phone-warn").show();
-        }
-    }
-
-    total_steps = enchantment_foundation.length;
-    total_tries = 0;
-    start_time = performance.now();
-
-    $("#solution").hide();
-    $("#error").hide();
-    updateSolutionHeader(mode);
-
-    worker.postMessage({
-        msg: "process",
-        item: item_namespace,
-        enchants: enchantment_foundation,
-        mode: mode
-    });
-    $("#progress .lbl").text(languageJson.calculating_solution);
-    $("#progress").show();
-}
-
-function languageChangeListener(){
-    const selectLanguage = document.getElementById('language');
-    selectLanguage.addEventListener('change', function() {
-        const selectedValue = selectLanguage.value;
-        changePageLanguage(selectedValue);
-    });
-}
-
-async function setupLanguage(){
-    for (const i in languages){
-        $("<option/>", {'value': i}).text(languages[i]).appendTo('#language');
-    }
-    defineBrowserLanguage();
-    languageChangeListener();
-}
-
-function defineBrowserLanguage(){
-    if (!localStorage.getItem("savedlanguage")) {
-        // language isn't saved and has to be detected
-        const browserLanguage = navigator.language || navigator.userLanguage;
-        if (languages[browserLanguage]){
-            changePageLanguage(browserLanguage);
-        } else {
-            changePageLanguage('en');
-        }
-    } else {
-        // language is saved, load from save
-        changePageLanguage(localStorage.getItem("savedlanguage"));
-    }
-}
-
-async function changePageLanguage(language){
-    if (!languages[language]){
-        console.error("Trying to switch to unknown language:", language);
-        return;
-    }
-
-    languageId = language;
-    languageJson = await loadJsonLanguage(language).then(languageData => { return languageData});
-    if (languageJson){
-        changeLanguageByJson(languageJson);
-        localStorage.setItem("savedlanguage", language);
-        // ^ Save language choice to localstorage
-    }
-}
-
-function loadJsonLanguage(language) {
-    return fetch('languages/'+language+'.json?'+languages_cache_key)
-      .then(response => {
-        if (!response.ok) {
-          throw new Error('Can\'t load language file');
-        }
-        return response.json();
-      })
-      .then(data => {
-        return data;
-      })
-      .catch(error => {
-        console.error('Language file error:', error);
-        return null;
-      });
-}
-
-
-function changeLanguageByJson(languageJson){
-    /* check for duplicate names */
-    const map = {};
-    for (let i in languageJson.enchants){
-        if (map[languageJson.enchants[i]]){
-            console.error("Duplicate string for enchant names (must be unique)", languageId, i, map[languageJson.enchants[i]]);
-        }
-        map[languageJson.enchants[i]] = i;
-    }
-
-    const h1Element = document.getElementsByTagName('h1')[0];
-    h1Element.textContent = languageJson.h1_title;
-
-    /* paragraphs */
-    const paragraphs = document.getElementsByTagName('p');
-    paragraphs[1].innerHTML = languageJson.paragraph_1;
-    paragraphs[2].innerHTML = languageJson.paragraph_2;
-    paragraphs[3].innerHTML = languageJson.paragraph_3;
-
-
-    /* selection */
-    const options = document.getElementById("item").getElementsByTagName("option");
-    let i = 1;
-
-    options[0].textContent = languageJson.choose_an_item_to_enchant;
-    data.items.forEach(item_namespace => {
-        options[i].textContent = languageJson.items[item_namespace];
-        i++;
-    });
-
-    /* other UI */
-    document.getElementById("override-incompatible").textContent = languageJson.checkbox_label_incompatible;
-    document.getElementById("override-max-number").textContent = languageJson.checkbox_label_max_number;
-
-    document.getElementById("calculate").textContent = languageJson.calculate;
-
-    document.getElementById("optimize-label").textContent = languageJson.optimize_for;
-    document.getElementById("optimize-xp").textContent = languageJson.radio_label_optimize_xp;
-    document.getElementById("optimize-pwp").textContent = languageJson.radio_label_optimize_pwp;
-
-    document.getElementById("total-cost-label").textContent = languageJson.total_cost;
-
-    document.getElementById("xp-range-note").textContent = languageJson.note;
-
-    $("select#item").change();
-    $("#solution").hide();
-    $("#error").hide();
-}
+window.addEventListener("resize", () => {
+  state.skyMetrics = null;
+});
